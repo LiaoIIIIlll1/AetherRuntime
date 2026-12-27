@@ -11,7 +11,7 @@ jobs:
     name: Linux C++20 Core + Converter Tests
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Configure & Build C++20 Core (Clang)
         run: |
@@ -28,9 +28,9 @@ jobs:
 
   macos-swift6-and-metal:
     name: macOS Apple Silicon Swift 6 + Metal Shaders
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Inspect Xcode & Swift Toolchain
         run: |
