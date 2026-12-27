@@ -108,14 +108,14 @@ public final class AetherANEBackend: @unchecked Sendable {
 
     /// Runs the VLM Vision Encoder on ANE, consuming a `CVPixelBuffer` (camera/photo) and returning
     /// visual token embeddings (`MLMultiArray`) ready to be injected into the LLM prefill stream.
-    public func encodeVision(pixelBuffer: CVPixelBuffer) async throws -> MLMultiArray {
+    public func encodeVision(pixelBuffer: CVPixelBuffer) throws -> MLMultiArray {
         guard let visionModel else {
             throw AetherANEError.modelNotLoaded("vision")
         }
         let provider = try MLDictionaryFeatureProvider(dictionary: [
             "image": MLFeatureValue(pixelBuffer: pixelBuffer),
         ])
-        let output = try await visionModel.prediction(from: provider)
+        let output = try visionModel.prediction(from: provider)
         guard let embeddings = output.featureValue(for: "visual_embeddings")?.multiArrayValue else {
             throw AetherANEError.missingOutputFeature("visual_embeddings")
         }
@@ -128,7 +128,7 @@ public final class AetherANEBackend: @unchecked Sendable {
         tokenIds: [Int32],
         causalMask: MLMultiArray,
         chunkSize: Int
-    ) async throws -> MLMultiArray {
+    ) throws -> MLMultiArray {
         guard let prefillModel, let state = kvState else {
             throw AetherANEError.modelNotLoaded("prefill")
         }
@@ -143,7 +143,7 @@ public final class AetherANEBackend: @unchecked Sendable {
             "input_ids": MLFeatureValue(multiArray: inputIds),
             "causal_mask": MLFeatureValue(multiArray: causalMask),
         ])
-        let output = try await prefillModel.prediction(from: provider, using: state)
+        let output = try prefillModel.prediction(from: provider, using: state)
         guard let logits = output.featureValue(for: "logits")?.multiArrayValue else {
             throw AetherANEError.missingOutputFeature("logits")
         }
@@ -156,7 +156,7 @@ public final class AetherANEBackend: @unchecked Sendable {
     public func runStatefulDecode(
         tokenId: Int32,
         causalMask: MLMultiArray
-    ) async throws -> MLMultiArray {
+    ) throws -> MLMultiArray {
         guard let decodeModel, let state = kvState else {
             throw AetherANEError.modelNotLoaded("decode")
         }
@@ -168,7 +168,7 @@ public final class AetherANEBackend: @unchecked Sendable {
             "input_ids": MLFeatureValue(multiArray: inputIds),
             "causal_mask": MLFeatureValue(multiArray: causalMask),
         ])
-        let output = try await decodeModel.prediction(from: provider, using: state)
+        let output = try decodeModel.prediction(from: provider, using: state)
         guard let logits = output.featureValue(for: "logits")?.multiArrayValue else {
             throw AetherANEError.missingOutputFeature("logits")
         }

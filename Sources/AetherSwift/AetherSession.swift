@@ -92,6 +92,22 @@ public struct GenerationOptions: Sendable {
     }
 }
 
+/// ARC-managed Sendable wrapper around C ABI opaque handles so `actor` isolation
+/// remains 100% compliant with Swift 6 strict concurrency (no nonisolated `OpaquePointer` access in `deinit`).
+private final class ManagedCHandle: @unchecked Sendable {
+    let ptr: OpaquePointer
+    private let destroyer: @Sendable (OpaquePointer) -> Void
+
+    init(_ ptr: OpaquePointer, destroyer: @escaping @Sendable (OpaquePointer) -> Void) {
+        self.ptr = ptr
+        self.destroyer = destroyer
+    }
+
+    deinit {
+        destroyer(ptr)
+    }
+}
+
 /// High-level Swift Concurrency actor orchestrating AetherRuntime's full heterogeneous iPhone stack:
 /// - `AetherCore` (C++20): 16 KB mmap weights, BPE Tokenizer, JSON Grammar FSM, Speculative Drafting,
 ///   Paged KV-Cache governance, and HeterogeneousScheduler
@@ -100,11 +116,15 @@ public struct GenerationOptions: Sendable {
 /// - `AetherAccelerate`: Background-safe CPU/AMX fallback & vectorized sampling
 @available(iOS 18.0, macOS 15.0, *)
 public actor AetherSession {
-    private let handle: OpaquePointer
-    private let tokenizerHandle: OpaquePointer?
-    private let grammarHandle: OpaquePointer
+    private let engineBox: ManagedCHandle
+    private let tokenizerBox: ManagedCHandle?
+    private let grammarBox: ManagedCHandle
     private let telemetry = SystemTelemetryMonitor()
     private let config: AetherSessionConfig
+
+    private var handle: OpaquePointer { engineBox.ptr }
+    private var tokenizerHandle: OpaquePointer? { tokenizerBox?.ptr }
+    private var grammarHandle: OpaquePointer { grammarBox.ptr }
 
     #if canImport(Metal)
     private var metalExecutor: AetherMetalExecutor?
@@ -152,32 +172,29 @@ public actor AetherSession {
         guard let rawHandle = aether_engine_create(&caps) else {
             throw AetherRuntimeError.engineCreationFailed
         }
-        self.handle = rawHandle
+        let engBox = ManagedCHandle(rawHandle) { aether_engine_destroy($0) }
 
         let loadStatus = config.weightsURL.path.withCString { cPath in
             aether_engine_load_model(rawHandle, cPath, config.maxKVPages)
         }
         guard loadStatus == 0 else {
-            aether_engine_destroy(rawHandle)
             throw AetherRuntimeError.modelLoadFailed(loadStatus)
         }
+        self.engineBox = engBox
 
         if let tokURL = config.tokenizerURL {
             guard let tokH = tokURL.path.withCString({ aether_tokenizer_load_json($0) }) else {
-                aether_engine_destroy(rawHandle)
                 throw AetherRuntimeError.tokenizerLoadFailed
             }
-            self.tokenizerHandle = tokH
+            self.tokenizerBox = ManagedCHandle(tokH) { aether_tokenizer_destroy($0) }
         } else {
-            self.tokenizerHandle = nil
+            self.tokenizerBox = nil
         }
 
         guard let gramH = aether_grammar_json_create() else {
-            if let tokH = self.tokenizerHandle { aether_tokenizer_destroy(tokH) }
-            aether_engine_destroy(rawHandle)
             throw AetherRuntimeError.engineCreationFailed
         }
-        self.grammarHandle = gramH
+        self.grammarBox = ManagedCHandle(gramH) { aether_grammar_json_destroy($0) }
 
         // Wire single-CommandBuffer Metal GPU Executor directly to the 16 KB mmap weight buffer.
         #if canImport(Metal)
@@ -194,14 +211,6 @@ public actor AetherSession {
             }
         }
         #endif
-    }
-
-    deinit {
-        aether_grammar_json_destroy(grammarHandle)
-        if let tokenizerHandle {
-            aether_tokenizer_destroy(tokenizerHandle)
-        }
-        aether_engine_destroy(handle)
     }
 
     public func reset() {

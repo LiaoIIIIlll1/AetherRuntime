@@ -133,7 +133,7 @@ public final class AetherMetalExecutor: @unchecked Sendable {
         self.pageIsQ8Buf = try makeBuf(Int(maxPages))
         self.pageIsQ8 = [UInt8](repeating: 0, count: Int(maxPages))
 
-        self.freePages = (0..<maxPages).reversed()
+        self.freePages = Array((0..<maxPages).reversed())
 
         let hBytes = Int(cfg.hidden_size) * 2
         let kvBytes = kvDim * 2
@@ -153,7 +153,7 @@ public final class AetherMetalExecutor: @unchecked Sendable {
 
     public func reset() {
         pageTable.removeAll(keepingCapacity: true)
-        freePages = (0..<maxPages).reversed()
+        freePages = Array((0..<maxPages).reversed())
         for i in 0..<pageIsQ8.count { pageIsQ8[i] = 0 }
         cachedTokens = 0
         totalSeenTokens = 0

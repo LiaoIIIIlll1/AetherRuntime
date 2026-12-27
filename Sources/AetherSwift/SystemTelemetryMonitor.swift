@@ -50,8 +50,7 @@ public final class SystemTelemetryMonitor: @unchecked Sendable {
             queue: DispatchQueue.global(qos: .utility)
         )
         source.setEventHandler { [weak self] in
-            guard let self else { return }
-            let event = source.data
+            guard let self, let event = self.pressureSource?.data else { return }
             let level: UInt32
             if event.contains(.critical) {
                 level = 2
