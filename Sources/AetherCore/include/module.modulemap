@@ -1,0 +1,4 @@
+module AetherCore {
+    header "aether/c_api.h"
+    export *
+}

@@ -1,0 +1,10 @@
+build/
+.build/
+.swiftpm/
+*.xcuserdata
+.DS_Store
+__pycache__/
+*.pyc
+*.aeth
+*.mlpackage/
+*.mlmodelc/
