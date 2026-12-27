@@ -169,3 +169,80 @@ kernel void gemv_lut4_f16(
         y[row] = half(total);
     }
 }
+
+// ============================================================================
+// FP16 Weights x FP16 Input -> FP32 Logits GEMV (LM Head)
+// Keeps output logits in FP32 inside shared unified memory for direct CPU
+// sampling + JSON Grammar FSM masking without a separate conversion pass.
+// ============================================================================
+
+kernel void gemv_f16_to_f32(
+    device const half*   weights [[buffer(0)]],
+    device const half*   x       [[buffer(1)]],
+    device float*        logits  [[buffer(2)]],
+    constant GemvParams& params  [[buffer(3)]],
+    uint tgpig [[threadgroup_position_in_grid]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint sgs   [[simdgroups_per_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]]
+) {
+    const uint row = tgpig * sgs + sgitg;
+    if (row >= params.rows) {
+        return;
+    }
+
+    device const half* row_ptr = weights + row * params.cols;
+    float acc = 0.0f;
+    for (uint c = lane; c < params.cols; c += 32) {
+        acc = fma(float(row_ptr[c]), float(x[c]), acc);
+    }
+
+    const float total = simd_sum(acc);
+    if (lane == 0) {
+        logits[row] = total;
+    }
+}
+
+kernel void gemv_q4_0_to_f32(
+    device const BlockQ4_0* weights [[buffer(0)]],
+    device const half*      x       [[buffer(1)]],
+    device float*           logits  [[buffer(2)]],
+    constant GemvParams&    params  [[buffer(3)]],
+    uint tgpig [[threadgroup_position_in_grid]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint sgs   [[simdgroups_per_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]]
+) {
+    const uint row = tgpig * sgs + sgitg;
+    if (row >= params.rows) {
+        return;
+    }
+
+    const uint bpr = params.blocks_per_row;
+    const uint cols = params.cols;
+    device const BlockQ4_0* row_ptr = weights + row * bpr;
+
+    float acc = 0.0f;
+    for (uint b = lane; b < bpr; b += 32) {
+        const uint col_base = b * kBlockSizeQ4_0;
+        const BlockQ4_0 blk = row_ptr[b];
+        const float d = float(blk.d);
+        float sum = 0.0f;
+        for (uint j = 0; j < 16; ++j) {
+            const uint c0 = col_base + j * 2;
+            const uint c1 = c0 + 1;
+            const float x0 = (c0 < cols) ? float(x[c0]) : 0.0f;
+            const float x1 = (c1 < cols) ? float(x[c1]) : 0.0f;
+            const uchar p = blk.qs[j];
+            sum = fma(float(int(p & 0x0Fu) - 8), x0,
+                      fma(float(int(p >> 4) - 8), x1, sum));
+        }
+        acc = fma(sum, d, acc);
+    }
+
+    const float total = simd_sum(acc);
+    if (lane == 0) {
+        logits[row] = total;
+    }
+}
+

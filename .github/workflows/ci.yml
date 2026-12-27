@@ -1,0 +1,57 @@
+name: AetherRuntime CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  linux-cpp20-and-tools:
+    name: Linux C++20 Core + Converter Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure & Build C++20 Core (Clang)
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++
+          cmake --build build -j
+
+      - name: Run C++20 Verification Suite (CTest)
+        run: ctest --test-dir build --output-on-failure --verbose
+
+      - name: Verify Safetensors & GGUF -> .aeth Converter E2E
+        run: |
+          python3 -m py_compile Tools/convert_to_aeth.py Tools/export_coreml_ane.py
+          python3 Tests/test_converter.py
+
+  macos-swift6-and-metal:
+    name: macOS Apple Silicon Swift 6 + Metal Shaders
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Inspect Xcode & Swift Toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Compile All Metal Shaders (xcrun metal -> metallib)
+        run: |
+          mkdir -p .metal_ci_build
+          for f in QuantizedGEMV FusedOps PagedAttention PrefillGEMM; do
+            echo "Compiling ${f}.metal..."
+            xcrun -sdk macosx metal -std=metal3.1 -Wall -Werror \
+              -ISources/AetherMetal/Shaders \
+              -c "Sources/AetherMetal/Shaders/${f}.metal" \
+              -o ".metal_ci_build/${f}.air"
+          done
+          xcrun -sdk macosx metallib .metal_ci_build/*.air -o .metal_ci_build/AetherShaders.metallib
+          ls -lh .metal_ci_build/AetherShaders.metallib
+
+      - name: Build Swift Package (AetherCore + Metal + ANE + Accelerate + Swift)
+        run: swift build -c release
+
+      - name: Run Swift + C++20 + Metal Integration Tests
+        run: swift test --verbose

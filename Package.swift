@@ -77,6 +77,13 @@ let package = Package(
             ],
             path: "Sources/AetherSwift"
         ),
+
+        // Swift + Metal + C++20 integration tests (executed on macOS CI & Xcode).
+        .testTarget(
+            name: "AetherSwiftTests",
+            dependencies: ["AetherSwift", "AetherMetal", "AetherCore"],
+            path: "Tests/AetherSwiftTests"
+        ),
     ],
     cxxLanguageStandard: .cxx20
 )

@@ -1,9 +1,12 @@
 #include "aether/c_api.h"
 #include "aether/engine.hpp"
+#include "aether/grammar.hpp"
 #include "aether/kv_cache.hpp"
 #include "aether/model_loader.hpp"
 #include "aether/quantization.hpp"
 #include "aether/scheduler.hpp"
+#include "aether/speculative.hpp"
+#include "aether/tokenizer.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -504,15 +507,259 @@ void test_mmap_alignment_and_end_to_end_transformer() {
                 cos_q4_vs_f32, cos_lut4_vs_f32, eng_q4.kv_cache()->stats().q8_pages);
 }
 
+void test_bpe_tokenizer() {
+    // Minimal valid HuggingFace tokenizer.json fixture using GPT-2 byte-level BPE ('Ġ' = U+0120 = space)
+    const std::string hf_json = R"({
+        "added_tokens": [
+            {"id": 0, "content": "<|begin_of_text|>", "special": true},
+            {"id": 1, "content": "<|end_of_text|>", "special": true}
+        ],
+        "model": {
+            "vocab": {
+                "<|begin_of_text|>": 0,
+                "<|end_of_text|>": 1,
+                "h": 2, "e": 3, "l": 4, "o": 5, "w": 6, "r": 7, "d": 8,
+                "\u0120": 9, "!": 10,
+                "he": 11, "ll": 12, "hell": 13, "hello": 14,
+                "\u0120w": 15, "\u0120wor": 16, "or": 17, "ld": 18, "\u0120world": 19
+            },
+            "merges": [
+                "h e",
+                "l l",
+                "he ll",
+                "hell o",
+                "o r",
+                "\u0120 w",
+                "\u0120w or",
+                "l d",
+                "\u0120wor ld"
+            ]
+        }
+    })";
+
+    BPETokenizer tok;
+    EXPECT_TRUE(tok.load_from_json_string(hf_json) == StatusCode::Ok);
+    EXPECT_TRUE(tok.vocab_size() == 20);
+    EXPECT_TRUE(tok.bos_token_id() == 0);
+    EXPECT_TRUE(tok.eos_token_id() == 1);
+
+    const auto ids = tok.encode("hello world!<|end_of_text|>", true);
+    EXPECT_TRUE(ids.size() == 5);
+    EXPECT_TRUE(ids[0] == 0);  // <|begin_of_text|>
+    EXPECT_TRUE(ids[1] == 14); // "hello"
+    EXPECT_TRUE(ids[2] == 19); // " world"
+    EXPECT_TRUE(ids[3] == 10); // "!"
+    EXPECT_TRUE(ids[4] == 1);  // <|end_of_text|>
+
+    const std::string decoded = tok.decode(ids, true);
+    EXPECT_TRUE(decoded == "hello world!");
+    std::cout << "[PASS] test_bpe_tokenizer\n";
+}
+
+void test_json_grammar_constrained_decoding() {
+    // Build a compact JSON-capable vocab covering structural tokens, strings, numbers, bools, null.
+    const std::vector<std::string> vocab = {
+        "<bos>", "<eos>", "{", "}", "[", "]", ":", ",", "\"",
+        "name", "score", "ok", "true", "false", "null", "42", "3.14", " ", "INVALID_RAW", "\x01" "BAD"
+    };
+    BPETokenizer tok;
+    EXPECT_TRUE(tok.load_from_tables(vocab, {}, 0, 1, false) == StatusCode::Ok);
+
+    JsonGrammarMasker grammar;
+    std::mt19937 rng(999);
+    std::uniform_real_distribution<float> logit_dist(-3.0f, 3.0f);
+
+    std::string generated;
+    std::vector<float> logits(vocab.size());
+
+    // Step 0 (root): verify INVALID_RAW, control token, and <eos> are masked out, while '{' is allowed!
+    for (float& l : logits) l = 1.0f;
+    logits[18] = 100.0f;
+    logits[19] = 100.0f;
+    const uint32_t allowed0 = grammar.mask_logits(tok, logits.data(), static_cast<uint32_t>(vocab.size()));
+    EXPECT_TRUE(allowed0 > 0);
+    EXPECT_TRUE(std::isinf(logits[18]) && logits[18] < 0.0f); // INVALID_RAW masked outside string
+    EXPECT_TRUE(std::isinf(logits[19]) && logits[19] < 0.0f); // Control char masked everywhere
+    EXPECT_TRUE(std::isinf(logits[1]) && logits[1] < 0.0f);   // <eos> masked before completion
+    EXPECT_TRUE(std::isfinite(logits[2]));                    // '{' allowed
+
+    // Walk a valid JSON object: {"name":"ok","score":42,"ok":true}
+    const uint32_t seq[] = {2, 8, 9, 8, 6, 8, 11, 8, 7, 8, 10, 8, 6, 15, 7, 8, 11, 8, 6, 12, 3};
+    bool in_string = false;
+    for (uint32_t tid : seq) {
+        for (float& l : logits) l = logit_dist(rng);
+        logits[18] = 999.0f; // Bare identifier: illegal outside strings, legal inside strings
+        logits[19] = 999.0f; // Unescaped control byte: ALWAYS illegal in JSON
+        const uint32_t allowed = grammar.mask_logits(tok, logits.data(), static_cast<uint32_t>(vocab.size()));
+        EXPECT_TRUE(allowed > 0);
+        EXPECT_TRUE(std::isinf(logits[19]));
+        if (!in_string) {
+            EXPECT_TRUE(std::isinf(logits[18]));
+        }
+        EXPECT_TRUE(std::isfinite(logits[tid]));
+        EXPECT_TRUE(grammar.accept_piece(tok.token_bytes(tid)));
+        generated += tok.token_bytes(tid);
+        if (tid == 8) in_string = !in_string;
+    }
+
+    EXPECT_TRUE(grammar.is_complete());
+    // Now <eos> MUST be allowed!
+    for (float& l : logits) l = 0.0f;
+    (void)grammar.mask_logits(tok, logits.data(), static_cast<uint32_t>(vocab.size()));
+    EXPECT_TRUE(std::isfinite(logits[1]));
+
+    std::cout << "[PASS] test_json_grammar_constrained_decoding (" << generated << ")\n";
+}
+
+void test_speculative_decoding_and_kv_rollback() {
+    // 1. Test PagedKVCache::rollback_tokens across page boundaries
+    PagedKVConfig kv_cfg{};
+    kv_cfg.num_layers = 1;
+    kv_cfg.num_kv_heads = 2;
+    kv_cfg.head_dim = 32;
+    kv_cfg.page_size = 16;
+    kv_cfg.max_pages = 8;
+
+    PagedKVCache kv(kv_cfg);
+    std::vector<float> dummy(kv_cfg.num_kv_heads * kv_cfg.head_dim, 0.25f);
+    for (int i = 0; i < 20; ++i) {
+        EXPECT_TRUE(kv.append_layer_kv(0, dummy.data(), dummy.data()) == StatusCode::Ok);
+        EXPECT_TRUE(kv.commit_token() == StatusCode::Ok);
+    }
+    EXPECT_TRUE(kv.stats().active_pages == 2);
+    EXPECT_TRUE(kv.stats().cached_tokens == 20);
+    // Roll back 6 tokens (20 -> 14): page 1 should be freed back to free_pages!
+    EXPECT_TRUE(kv.rollback_tokens(6) == StatusCode::Ok);
+    EXPECT_TRUE(kv.stats().cached_tokens == 14);
+    EXPECT_TRUE(kv.stats().active_pages == 1);
+    EXPECT_TRUE(kv.stats().free_pages == 7);
+
+    // 2. Test Prompt Lookup N-gram Drafting
+    SpeculativeConfig scfg{};
+    scfg.max_draft_tokens = 4;
+    SpeculativeDecoder spec(scfg);
+    const std::vector<uint32_t> hist = {1, 2, 3, 4, 5, 6, 9, 2, 3};
+    const auto proposed = spec.propose_prompt_lookup(hist);
+    EXPECT_TRUE(proposed.size() == 4);
+    EXPECT_TRUE(proposed[0] == 4 && proposed[1] == 5 && proposed[2] == 6 && proposed[3] == 9);
+
+    // 3. Verify lossless equivalence: standard greedy decode vs speculative verify_step on same Q4_0 model!
+    const std::string q4_path = "/tmp/aether_test_models/mini_q4_0.aeth";
+    AetherEngine eng_baseline, eng_spec;
+    EXPECT_TRUE(eng_baseline.load_model(q4_path, 16) == StatusCode::Ok);
+    EXPECT_TRUE(eng_spec.load_model(q4_path, 16) == StatusCode::Ok);
+
+    RuntimeTelemetry tel{};
+    SamplingConfig greedy{};
+    greedy.temperature = 0.0f;
+    greedy.top_k = 1;
+    greedy.repetition_penalty = 1.0f;
+
+    const std::vector<uint32_t> prompt = {1, 5, 12, 3, 27};
+    std::vector<float> base_logits, spec_logits;
+    for (uint32_t t : prompt) {
+        EXPECT_TRUE(eng_baseline.forward_token(t, tel, WorkloadPhase::Prefill, 5, base_logits).status == StatusCode::Ok);
+        EXPECT_TRUE(eng_spec.forward_token(t, tel, WorkloadPhase::Prefill, 5, spec_logits).status == StatusCode::Ok);
+    }
+
+    // Generate 8 greedy tokens with baseline engine
+    std::vector<uint32_t> base_gen;
+    uint64_t rng_base = 42;
+    std::vector<uint32_t> base_hist = prompt;
+    for (int i = 0; i < 8; ++i) {
+        const uint32_t nxt = eng_baseline.sample_token(base_logits, base_hist, greedy, rng_base);
+        base_gen.push_back(nxt);
+        base_hist.push_back(nxt);
+        EXPECT_TRUE(eng_baseline.forward_token(nxt, tel, WorkloadPhase::Decode, 1, base_logits).status == StatusCode::Ok);
+    }
+
+    // Now feed a partially-correct draft [base_gen[0], base_gen[1], WRONG, WRONG] to SpeculativeDecoder
+    // and verify it accepts [base_gen[0], base_gen[1], base_gen[2]] (2 draft + 1 correction), rolls back
+    // the 2 rejected KV tokens, and matches baseline 100% identically through token 7!
+    std::vector<uint32_t> spec_gen;
+    uint64_t rng_spec = 42;
+    std::vector<uint32_t> spec_hist = prompt;
+    const uint32_t wrong_tok = (base_gen[2] + 1) % eng_spec.config().vocab_size;
+    const std::vector<uint32_t> draft = {base_gen[0], base_gen[1], wrong_tok, wrong_tok};
+
+    auto vout = spec.verify_step(eng_spec, spec_logits, draft, spec_hist, tel, greedy, rng_spec);
+    EXPECT_TRUE(vout.status == StatusCode::Ok);
+    EXPECT_TRUE(vout.draft_accepted == 2);
+    EXPECT_TRUE(vout.accepted_tokens.size() == 3);
+    for (std::size_t i = 0; i < 3; ++i) {
+        EXPECT_TRUE(vout.accepted_tokens[i] == base_gen[i]);
+        spec_gen.push_back(vout.accepted_tokens[i]);
+        spec_hist.push_back(vout.accepted_tokens[i]);
+    }
+    spec_logits = std::move(vout.next_logits);
+    // KV cache must hold exact prompt(5) + 3 accepted = 8 tokens (rejected tokens rolled back cleanly!)
+    EXPECT_TRUE(eng_spec.kv_cache()->cached_tokens() == 8);
+
+    // Continue decoding remaining 5 tokens and assert 100% token-for-token parity!
+    for (int i = 3; i < 8; ++i) {
+        const uint32_t nxt = eng_spec.sample_token(spec_logits, spec_hist, greedy, rng_spec);
+        EXPECT_TRUE(nxt == base_gen[static_cast<std::size_t>(i)]);
+        spec_gen.push_back(nxt);
+        spec_hist.push_back(nxt);
+        EXPECT_TRUE(eng_spec.forward_token(nxt, tel, WorkloadPhase::Decode, 1, spec_logits).status == StatusCode::Ok);
+    }
+
+    // 4. Verify Leviathan lossless rejection sampling boundary (p_target == p_draft -> accepts all K + 1)
+    const std::vector<uint32_t> k_draft = {1, 2};
+    const std::vector<std::vector<float>> p_d = {{0.1f, 0.8f, 0.1f}, {0.1f, 0.1f, 0.8f}};
+    const std::vector<std::vector<float>> p_t = {{0.1f, 0.8f, 0.1f}, {0.1f, 0.1f, 0.8f}, {0.9f, 0.05f, 0.05f}};
+    uint64_t rej_rng = 1234;
+    const auto rej_out = SpeculativeDecoder::lossless_rejection_sample(k_draft, p_d, p_t, rej_rng);
+    EXPECT_TRUE(rej_out.size() == 3);
+    EXPECT_TRUE(rej_out[0] == 1 && rej_out[1] == 2);
+
+    std::printf("[PASS] test_speculative_decoding_and_kv_rollback (accepted=%u/%u, lossless parity=100%%)\n",
+                vout.draft_accepted, vout.draft_proposed);
+}
+
+int verify_external_aeth(const std::string& path) {
+    AetherEngine eng;
+    const auto st = eng.load_model(path, 16);
+    if (st != StatusCode::Ok) {
+        std::cerr << "[FAIL] Failed to load external .aeth file: " << path << "\n";
+        return 1;
+    }
+    RuntimeTelemetry tel{};
+    std::vector<float> logits;
+    for (uint32_t tok : {1u, 2u, 3u, 4u}) {
+        const auto res = eng.forward_token(tok, tel, WorkloadPhase::Prefill, 4, logits);
+        if (res.status != StatusCode::Ok || logits.size() != eng.config().vocab_size) {
+            std::cerr << "[FAIL] Forward pass failed on external .aeth file: " << path << "\n";
+            return 1;
+        }
+        for (float v : logits) {
+            if (!std::isfinite(v)) {
+                std::cerr << "[FAIL] Non-finite logit produced on external .aeth file: " << path << "\n";
+                return 1;
+            }
+        }
+    }
+    std::cout << "[PASS] verify_external_aeth (" << path << ", vocab=" << eng.config().vocab_size
+              << ", layers=" << eng.config().num_layers << ")\n";
+    return 0;
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 3 && std::string(argv[1]) == "--verify-aeth") {
+        return verify_external_aeth(argv[2]);
+    }
+
     std::cout << "=== AetherRuntime C++20 Core Verification Suite ===\n";
     test_fp16_conversion();
     test_quantization_and_gemv();
     test_paged_kv_cache_compression_and_sink_eviction();
     test_heterogeneous_scheduler();
     test_mmap_alignment_and_end_to_end_transformer();
+    test_bpe_tokenizer();
+    test_json_grammar_constrained_decoding();
+    test_speculative_decoding_and_kv_rollback();
 
     if (g_failures == 0) {
         std::cout << "=== ALL TESTS PASSED ===\n";

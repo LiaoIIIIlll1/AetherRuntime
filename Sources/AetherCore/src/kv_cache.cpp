@@ -296,6 +296,38 @@ uint32_t PagedKVCache::evict_middle_pages(uint32_t target_max_pages) noexcept {
     return evicted_tokens;
 }
 
+StatusCode PagedKVCache::rollback_tokens(uint32_t count) noexcept {
+    if (count == 0) return StatusCode::Ok;
+    if (count > cached_tokens_) return StatusCode::InvalidArgument;
+
+    cached_tokens_ -= count;
+    total_seen_tokens_ = (total_seen_tokens_ >= count) ? (total_seen_tokens_ - count) : 0;
+
+    const uint32_t required_pages =
+        (cached_tokens_ == 0) ? 0 : ((cached_tokens_ + cfg_.page_size - 1) / cfg_.page_size);
+
+    while (page_table_.size() > required_pages) {
+        const uint32_t phys_id = page_table_.back();
+        page_table_.pop_back();
+        auto& page = pool_[phys_id];
+        page.in_use = false;
+        page.is_q8 = false;
+        page.token_count = 0;
+        std::vector<uint16_t>().swap(page.k_fp16);
+        std::vector<uint16_t>().swap(page.v_fp16);
+        std::vector<BlockQ8_0>().swap(page.k_q8);
+        std::vector<BlockQ8_0>().swap(page.v_q8);
+        free_pages_.push_back(phys_id);
+    }
+
+    if (!page_table_.empty()) {
+        const uint32_t rem = cached_tokens_ % cfg_.page_size;
+        pool_[page_table_.back()].token_count = (rem == 0) ? cfg_.page_size : rem;
+    }
+
+    return StatusCode::Ok;
+}
+
 bool PagedKVCache::is_physical_page_q8(uint32_t phys_page_id) const noexcept {
     return phys_page_id < pool_.size() && pool_[phys_page_id].is_q8;
 }

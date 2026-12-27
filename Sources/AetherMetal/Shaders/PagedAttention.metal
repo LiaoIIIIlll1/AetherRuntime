@@ -128,3 +128,37 @@ kernel void paged_attention_decode_gqa_mixed(
         }
     }
 }
+
+// ============================================================================
+// GPU-Side Paged KV-Cache Writer (FP16 active page)
+// Writes freshly projected & RoPE-rotated K/V directly into physical page pool
+// inside the same MTLComputeCommandEncoder as decode attention.
+// ============================================================================
+
+kernel void kv_cache_write_fp16(
+    device const half*      k_in        [[buffer(0)]], // [kv_dim]
+    device const half*      v_in        [[buffer(1)]], // [kv_dim]
+    device half*            k_pool_fp16 [[buffer(2)]],
+    device half*            v_pool_fp16 [[buffer(3)]],
+    device const uint*      page_table  [[buffer(4)]],
+    constant KVWriteParams& params      [[buffer(5)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= params.kv_dim) {
+        return;
+    }
+    const uint logical_page = params.token_pos / params.page_size;
+    const uint slot = params.token_pos % params.page_size;
+    const uint phys_page = page_table[logical_page];
+
+    const uint page_stride = params.num_layers * params.page_size * params.kv_dim;
+    const uint layer_stride = params.page_size * params.kv_dim;
+    const uint dst_idx = phys_page * page_stride
+                       + params.layer_idx * layer_stride
+                       + slot * params.kv_dim
+                       + gid;
+
+    k_pool_fp16[dst_idx] = k_in[gid];
+    v_pool_fp16[dst_idx] = v_in[gid];
+}
+

@@ -10,6 +10,9 @@ add_library(aether_core STATIC
     Sources/AetherCore/src/kv_cache.cpp
     Sources/AetherCore/src/scheduler.cpp
     Sources/AetherCore/src/model_loader.cpp
+    Sources/AetherCore/src/tokenizer.cpp
+    Sources/AetherCore/src/grammar.cpp
+    Sources/AetherCore/src/speculative.cpp
     Sources/AetherCore/src/engine.cpp
     Sources/AetherCore/src/c_api.cpp
 )

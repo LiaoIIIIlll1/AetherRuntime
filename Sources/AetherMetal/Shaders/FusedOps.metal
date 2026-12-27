@@ -100,3 +100,43 @@ kernel void swiglu_f16(
     const float silu_g = g / (1.0f + exp(-g));
     out[gid] = half(silu_g * u);
 }
+
+// ============================================================================
+// Zero-Copy Token Embedding Lookup (FP16 or FP32 table -> FP16 hidden state)
+// ============================================================================
+
+kernel void embed_lookup_f16(
+    device const uchar*  table_bytes [[buffer(0)]],
+    device half*         out_hidden  [[buffer(1)]],
+    constant EmbedParams& params     [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= params.hidden_size) {
+        return;
+    }
+    const ulong idx = ulong(params.token_id) * ulong(params.hidden_size) + ulong(gid);
+    if (params.is_fp16 != 0) {
+        device const half* tbl = reinterpret_cast<device const half*>(table_bytes);
+        out_hidden[gid] = tbl[idx];
+    } else {
+        device const float* tbl = reinterpret_cast<device const float*>(table_bytes);
+        out_hidden[gid] = half(tbl[idx]);
+    }
+}
+
+// ============================================================================
+// In-Place Residual Addition: hidden[i] += delta[i]
+// ============================================================================
+
+kernel void residual_add_f16(
+    device half*               hidden [[buffer(0)]],
+    device const half*         delta  [[buffer(1)]],
+    constant ResidualAddParams& params [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= params.count) {
+        return;
+    }
+    hidden[gid] = half(float(hidden[gid]) + float(delta[gid]));
+}
+

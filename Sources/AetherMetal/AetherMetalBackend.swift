@@ -11,6 +11,7 @@ public enum AetherMetalError: Error, Sendable {
     case pipelineCreationFailed(String)
     case unalignedZeroCopyPointer
     case bufferAllocationFailed
+    case missingTensor(String)
     case commandBufferExecutionFailed(String)
 }
 
@@ -19,6 +20,23 @@ public struct MetalGemvParams {
     public var rows: UInt32
     public var cols: UInt32
     public var blocksPerRow: UInt32
+}
+
+public struct MetalGemmParams {
+    public var m: UInt32
+    public var n: UInt32
+    public var k: UInt32
+    public var blocksPerRow: UInt32
+}
+
+public struct MetalEmbedParams {
+    public var tokenId: UInt32
+    public var hiddenSize: UInt32
+    public var isFP16: UInt32
+}
+
+public struct MetalResidualAddParams {
+    public var count: UInt32
 }
 
 public struct MetalRMSNormParams {
@@ -38,6 +56,14 @@ public struct MetalSwiGLUParams {
     public var count: UInt32
 }
 
+public struct MetalKVWriteParams {
+    public var layerIdx: UInt32
+    public var numLayers: UInt32
+    public var pageSize: UInt32
+    public var kvDim: UInt32
+    public var tokenPos: UInt32
+}
+
 public struct MetalPagedAttnParams {
     public var numQHeads: UInt32
     public var numKVHeads: UInt32
@@ -49,10 +75,23 @@ public struct MetalPagedAttnParams {
     public var invSqrtHeadDim: Float
 }
 
+public struct MetalFlashPrefillParams {
+    public var numQHeads: UInt32
+    public var numKVHeads: UInt32
+    public var headDim: UInt32
+    public var numLayers: UInt32
+    public var layerIdx: UInt32
+    public var pageSize: UInt32
+    public var startPos: UInt32
+    public var chunkLen: UInt32
+    public var invSqrtHeadDim: Float
+}
+
 /// Apple Silicon Metal GPU backend supporting:
 /// - Zero-copy binding of 16 KB page-aligned mmap `.aeth` weight buffers (`makeBuffer(bytesNoCopy:)`)
 /// - Zero-copy `IOSurface` tensor sharing with Core ML / ANE
-/// - Single-command-buffer fused Decode dispatch (Q4_0 / LUT4 GEMV, RMSNorm, RoPE, Paged GQA, SwiGLU)
+/// - Single-command-buffer fused Decode (Q4_0 / LUT4 / FP16 GEMV, RMSNorm, RoPE, Paged GQA, SwiGLU)
+/// - Hardware `simdgroup_matrix` tiled Prefill GEMM & FlashAttention-2 Prefill
 public final class AetherMetalBackend: @unchecked Sendable {
     public static let applePageSize: Int = 16_384
 
@@ -61,10 +100,17 @@ public final class AetherMetalBackend: @unchecked Sendable {
 
     private let gemvQ4Pipeline: MTLComputePipelineState
     private let gemvLUT4Pipeline: MTLComputePipelineState
+    private let gemvF16ToF32Pipeline: MTLComputePipelineState
+    private let gemvQ4ToF32Pipeline: MTLComputePipelineState
+    private let gemmQ4TiledPipeline: MTLComputePipelineState
     private let rmsNormPipeline: MTLComputePipelineState
     private let ropePipeline: MTLComputePipelineState
     private let swigluPipeline: MTLComputePipelineState
+    private let embedLookupPipeline: MTLComputePipelineState
+    private let residualAddPipeline: MTLComputePipelineState
+    private let kvWritePipeline: MTLComputePipelineState
     private let pagedAttnPipeline: MTLComputePipelineState
+    private let flashPrefillPipeline: MTLComputePipelineState
 
     public init(device: MTLDevice? = MTLCreateSystemDefaultDevice()) throws {
         guard let dev = device else {
@@ -79,15 +125,39 @@ public final class AetherMetalBackend: @unchecked Sendable {
         let library = try Self.loadShaderLibrary(device: dev)
         self.gemvQ4Pipeline = try Self.makePipeline(device: dev, library: library, name: "gemv_q4_0_f16")
         self.gemvLUT4Pipeline = try Self.makePipeline(device: dev, library: library, name: "gemv_lut4_f16")
+        self.gemvF16ToF32Pipeline = try Self.makePipeline(device: dev, library: library, name: "gemv_f16_to_f32")
+        self.gemvQ4ToF32Pipeline = try Self.makePipeline(device: dev, library: library, name: "gemv_q4_0_to_f32")
+        self.gemmQ4TiledPipeline = try Self.makePipeline(device: dev, library: library, name: "gemm_q4_0_f16_tiled")
         self.rmsNormPipeline = try Self.makePipeline(device: dev, library: library, name: "rmsnorm_residual_f16")
         self.ropePipeline = try Self.makePipeline(device: dev, library: library, name: "rope_neox_f16")
         self.swigluPipeline = try Self.makePipeline(device: dev, library: library, name: "swiglu_f16")
+        self.embedLookupPipeline = try Self.makePipeline(device: dev, library: library, name: "embed_lookup_f16")
+        self.residualAddPipeline = try Self.makePipeline(device: dev, library: library, name: "residual_add_f16")
+        self.kvWritePipeline = try Self.makePipeline(device: dev, library: library, name: "kv_cache_write_fp16")
         self.pagedAttnPipeline = try Self.makePipeline(device: dev, library: library, name: "paged_attention_decode_gqa_mixed")
+        self.flashPrefillPipeline = try Self.makePipeline(device: dev, library: library, name: "flash_attention_prefill_gqa_f16")
     }
 
     private static func loadShaderLibrary(device: MTLDevice) throws -> MTLLibrary {
         if let bundled = try? device.makeDefaultLibrary(bundle: .module) {
             return bundled
+        }
+        // Fallback for `swift test` CLI builds where SPM copies raw `.metal` files into Bundle.module
+        let shaderNames = ["AetherCommon", "QuantizedGEMV", "FusedOps", "PagedAttention", "PrefillGEMM"]
+        var combinedSource = ""
+        for name in shaderNames {
+            if let url = Bundle.module.url(forResource: name, withExtension: "metal")
+                ?? Bundle.module.url(forResource: name, withExtension: "metal", subdirectory: "Shaders"),
+               let src = try? String(contentsOf: url, encoding: .utf8)
+            {
+                let stripped = src.replacingOccurrences(of: "#include \"AetherCommon.metal\"", with: "")
+                combinedSource += "\n// --- \(name).metal ---\n" + stripped
+            }
+        }
+        if !combinedSource.isEmpty {
+            let options = MTLCompileOptions()
+            options.fastMathEnabled = true
+            return try device.makeLibrary(source: combinedSource, options: options)
         }
         if let fallback = device.makeDefaultLibrary() {
             return fallback
@@ -117,22 +187,28 @@ public final class AetherMetalBackend: @unchecked Sendable {
         byteLength: Int
     ) throws -> MTLBuffer {
         let addr = Int(bitPattern: baseAddress)
-        guard addr % Self.applePageSize == 0, byteLength % Self.applePageSize == 0 else {
-            throw AetherMetalError.unalignedZeroCopyPointer
+        if addr % Self.applePageSize == 0, byteLength % Self.applePageSize == 0,
+           let zeroCopy = device.makeBuffer(
+               bytesNoCopy: UnsafeMutableRawPointer(mutating: baseAddress),
+               length: byteLength,
+               options: [.storageModeShared, .hazardTrackingModeUntracked],
+               deallocator: nil
+           )
+        {
+            return zeroCopy
         }
-        guard let buffer = device.makeBuffer(
-            bytesNoCopy: UnsafeMutableRawPointer(mutating: baseAddress),
+        // Fallback on non-16KB host platforms (e.g., x86_64 macOS CI runners with 4KB mmap base)
+        guard let copied = device.makeBuffer(
+            bytes: baseAddress,
             length: byteLength,
-            options: [.storageModeShared, .hazardTrackingModeUntracked],
-            deallocator: nil
+            options: [.storageModeShared]
         ) else {
             throw AetherMetalError.bufferAllocationFailed
         }
-        return buffer
+        return copied
     }
 
-    /// Wraps an `IOSurface`-backed shared activation buffer (e.g., VLM visual tokens or ANE
-    /// prefill hidden states) as a zero-copy `MTLBuffer` on Apple Silicon Unified Memory.
+    /// Wraps an `IOSurface`-backed shared activation buffer as a zero-copy `MTLBuffer`.
     public func wrapIOSurfaceBuffer(_ surface: IOSurfaceRef) throws -> MTLBuffer {
         IOSurfaceLock(surface, [], nil)
         let basePtr = IOSurfaceGetBaseAddress(surface)
@@ -151,7 +227,47 @@ public final class AetherMetalBackend: @unchecked Sendable {
         return buffer
     }
 
-    /// Encodes a high-bandwidth SIMD-group Q4_0 GEMV (`y = W_q4 * x`) into an active compute encoder.
+    public func encodeEmbedLookup(
+        encoder: MTLComputeCommandEncoder,
+        weights: MTLBuffer,
+        weightsOffset: Int,
+        outputHidden: MTLBuffer,
+        tokenId: UInt32,
+        hiddenSize: UInt32,
+        isFP16: Bool
+    ) {
+        var params = MetalEmbedParams(
+            tokenId: tokenId,
+            hiddenSize: hiddenSize,
+            isFP16: isFP16 ? 1 : 0
+        )
+        encoder.setComputePipelineState(embedLookupPipeline)
+        encoder.setBuffer(weights, offset: weightsOffset, index: 0)
+        encoder.setBuffer(outputHidden, offset: 0, index: 1)
+        encoder.setBytes(&params, length: MemoryLayout<MetalEmbedParams>.stride, index: 2)
+        encoder.dispatchThreads(
+            MTLSize(width: Int(hiddenSize), height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: min(256, Int(hiddenSize)), height: 1, depth: 1)
+        )
+    }
+
+    public func encodeResidualAdd(
+        encoder: MTLComputeCommandEncoder,
+        hidden: MTLBuffer,
+        delta: MTLBuffer,
+        count: UInt32
+    ) {
+        var params = MetalResidualAddParams(count: count)
+        encoder.setComputePipelineState(residualAddPipeline)
+        encoder.setBuffer(hidden, offset: 0, index: 0)
+        encoder.setBuffer(delta, offset: 0, index: 1)
+        encoder.setBytes(&params, length: MemoryLayout<MetalResidualAddParams>.stride, index: 2)
+        encoder.dispatchThreads(
+            MTLSize(width: Int(count), height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: min(256, Int(count)), height: 1, depth: 1)
+        )
+    }
+
     public func encodeGemvQ4(
         encoder: MTLComputeCommandEncoder,
         weights: MTLBuffer,
@@ -161,18 +277,13 @@ public final class AetherMetalBackend: @unchecked Sendable {
         rows: UInt32,
         cols: UInt32
     ) {
-        var params = MetalGemvParams(
-            rows: rows,
-            cols: cols,
-            blocksPerRow: (cols + 31) / 32
-        )
+        var params = MetalGemvParams(rows: rows, cols: cols, blocksPerRow: (cols + 31) / 32)
         encoder.setComputePipelineState(gemvQ4Pipeline)
         encoder.setBuffer(weights, offset: weightsOffset, index: 0)
         encoder.setBuffer(inputX, offset: 0, index: 1)
         encoder.setBuffer(outputY, offset: 0, index: 2)
         encoder.setBytes(&params, length: MemoryLayout<MetalGemvParams>.stride, index: 3)
 
-        // 4 SIMD-groups (128 threads) per threadgroup; each SIMD-group computes 2 rows = 8 rows/TG.
         let simdgroupsPerTG = 4
         let rowsPerTG = simdgroupsPerTG * 2
         let numTGs = (Int(rows) + rowsPerTG - 1) / rowsPerTG
@@ -182,7 +293,6 @@ public final class AetherMetalBackend: @unchecked Sendable {
         )
     }
 
-    /// Encodes a Core ML / ANE parity LUT4 palettized GEMV (`y = W_lut4 * x`).
     public func encodeGemvLUT4(
         encoder: MTLComputeCommandEncoder,
         weights: MTLBuffer,
@@ -192,11 +302,7 @@ public final class AetherMetalBackend: @unchecked Sendable {
         rows: UInt32,
         cols: UInt32
     ) {
-        var params = MetalGemvParams(
-            rows: rows,
-            cols: cols,
-            blocksPerRow: (cols + 127) / 128
-        )
+        var params = MetalGemvParams(rows: rows, cols: cols, blocksPerRow: (cols + 127) / 128)
         encoder.setComputePipelineState(gemvLUT4Pipeline)
         encoder.setBuffer(weights, offset: weightsOffset, index: 0)
         encoder.setBuffer(inputX, offset: 0, index: 1)
@@ -211,12 +317,67 @@ public final class AetherMetalBackend: @unchecked Sendable {
         )
     }
 
-    /// Encodes fused Residual Add + RMSNorm in a single threadgroup reduction pass.
+    public func encodeLMHeadToF32(
+        encoder: MTLComputeCommandEncoder,
+        weights: MTLBuffer,
+        weightsOffset: Int,
+        weightDType: UInt32,
+        inputX: MTLBuffer,
+        outputLogitsF32: MTLBuffer,
+        vocabSize: UInt32,
+        hiddenSize: UInt32
+    ) {
+        let isQ4 = (weightDType == 4)
+        var params = MetalGemvParams(
+            rows: vocabSize,
+            cols: hiddenSize,
+            blocksPerRow: (hiddenSize + 31) / 32
+        )
+        encoder.setComputePipelineState(isQ4 ? gemvQ4ToF32Pipeline : gemvF16ToF32Pipeline)
+        encoder.setBuffer(weights, offset: weightsOffset, index: 0)
+        encoder.setBuffer(inputX, offset: 0, index: 1)
+        encoder.setBuffer(outputLogitsF32, offset: 0, index: 2)
+        encoder.setBytes(&params, length: MemoryLayout<MetalGemvParams>.stride, index: 3)
+
+        let simdgroupsPerTG = 4
+        let numTGs = (Int(vocabSize) + simdgroupsPerTG - 1) / simdgroupsPerTG
+        encoder.dispatchThreadgroups(
+            MTLSize(width: max(1, numTGs), height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: simdgroupsPerTG * 32, height: 1, depth: 1)
+        )
+    }
+
+    public func encodeGemmQ4Tiled(
+        encoder: MTLComputeCommandEncoder,
+        inputA: MTLBuffer,
+        weightsQ4: MTLBuffer,
+        weightsOffset: Int,
+        outputC: MTLBuffer,
+        m: UInt32,
+        n: UInt32,
+        k: UInt32
+    ) {
+        var params = MetalGemmParams(m: m, n: n, k: k, blocksPerRow: (k + 31) / 32)
+        encoder.setComputePipelineState(gemmQ4TiledPipeline)
+        encoder.setBuffer(inputA, offset: 0, index: 0)
+        encoder.setBuffer(weightsQ4, offset: weightsOffset, index: 1)
+        encoder.setBuffer(outputC, offset: 0, index: 2)
+        encoder.setBytes(&params, length: MemoryLayout<MetalGemmParams>.stride, index: 3)
+
+        let gridX = (Int(n) + 15) / 16
+        let gridY = (Int(m) + 15) / 16
+        encoder.dispatchThreadgroups(
+            MTLSize(width: max(1, gridX), height: max(1, gridY), depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
+        )
+    }
+
     public func encodeRMSNorm(
         encoder: MTLComputeCommandEncoder,
         hidden: MTLBuffer,
         residual: MTLBuffer,
         weight: MTLBuffer,
+        weightOffset: Int = 0,
         output: MTLBuffer,
         dim: UInt32,
         eps: Float,
@@ -226,7 +387,7 @@ public final class AetherMetalBackend: @unchecked Sendable {
         encoder.setComputePipelineState(rmsNormPipeline)
         encoder.setBuffer(hidden, offset: 0, index: 0)
         encoder.setBuffer(residual, offset: 0, index: 1)
-        encoder.setBuffer(weight, offset: 0, index: 2)
+        encoder.setBuffer(weight, offset: weightOffset, index: 2)
         encoder.setBuffer(output, offset: 0, index: 3)
         encoder.setBytes(&params, length: MemoryLayout<MetalRMSNormParams>.stride, index: 4)
 
@@ -237,7 +398,6 @@ public final class AetherMetalBackend: @unchecked Sendable {
         )
     }
 
-    /// Encodes in-place NeoX Rotary Positional Embedding.
     public func encodeRoPE(
         encoder: MTLComputeCommandEncoder,
         tensor: MTLBuffer,
@@ -263,7 +423,6 @@ public final class AetherMetalBackend: @unchecked Sendable {
         )
     }
 
-    /// Encodes fused SwiGLU (`silu(gate) * up`).
     public func encodeSwiGLU(
         encoder: MTLComputeCommandEncoder,
         gate: MTLBuffer,
@@ -284,7 +443,30 @@ public final class AetherMetalBackend: @unchecked Sendable {
         )
     }
 
-    /// Encodes mixed-precision (FP16 & Q8_0) Paged GQA FlashDecoding attention.
+    public func encodeKVWrite(
+        encoder: MTLComputeCommandEncoder,
+        kIn: MTLBuffer,
+        vIn: MTLBuffer,
+        kPoolFP16: MTLBuffer,
+        vPoolFP16: MTLBuffer,
+        pageTable: MTLBuffer,
+        params: MetalKVWriteParams
+    ) {
+        var mutableParams = params
+        encoder.setComputePipelineState(kvWritePipeline)
+        encoder.setBuffer(kIn, offset: 0, index: 0)
+        encoder.setBuffer(vIn, offset: 0, index: 1)
+        encoder.setBuffer(kPoolFP16, offset: 0, index: 2)
+        encoder.setBuffer(vPoolFP16, offset: 0, index: 3)
+        encoder.setBuffer(pageTable, offset: 0, index: 4)
+        encoder.setBytes(&mutableParams, length: MemoryLayout<MetalKVWriteParams>.stride, index: 5)
+
+        encoder.dispatchThreads(
+            MTLSize(width: Int(params.kvDim), height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: min(256, Int(params.kvDim)), height: 1, depth: 1)
+        )
+    }
+
     public func encodePagedAttention(
         encoder: MTLComputeCommandEncoder,
         query: MTLBuffer,
@@ -309,9 +491,32 @@ public final class AetherMetalBackend: @unchecked Sendable {
         encoder.setBuffer(output, offset: 0, index: 7)
         encoder.setBytes(&mutableParams, length: MemoryLayout<MetalPagedAttnParams>.stride, index: 8)
 
-        // One 32-thread SIMD-group per Query Head (zero threadgroup barriers in token loop).
         encoder.dispatchThreadgroups(
             MTLSize(width: Int(params.numQHeads), height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
+        )
+    }
+
+    public func encodeFlashPrefill(
+        encoder: MTLComputeCommandEncoder,
+        qChunk: MTLBuffer,
+        kPoolFP16: MTLBuffer,
+        vPoolFP16: MTLBuffer,
+        pageTable: MTLBuffer,
+        outputChunk: MTLBuffer,
+        params: MetalFlashPrefillParams
+    ) {
+        var mutableParams = params
+        encoder.setComputePipelineState(flashPrefillPipeline)
+        encoder.setBuffer(qChunk, offset: 0, index: 0)
+        encoder.setBuffer(kPoolFP16, offset: 0, index: 1)
+        encoder.setBuffer(vPoolFP16, offset: 0, index: 2)
+        encoder.setBuffer(pageTable, offset: 0, index: 3)
+        encoder.setBuffer(outputChunk, offset: 0, index: 4)
+        encoder.setBytes(&mutableParams, length: MemoryLayout<MetalFlashPrefillParams>.stride, index: 5)
+
+        encoder.dispatchThreadgroups(
+            MTLSize(width: Int(params.numQHeads), height: Int(params.chunkLen), depth: 1),
             threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
         )
     }

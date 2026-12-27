@@ -76,6 +76,10 @@ public:
     // Returns number of evicted tokens.
     uint32_t evict_middle_pages(uint32_t target_max_pages) noexcept;
 
+    // Rewinds the most recent `count` appended tokens (used by Speculative Decoding when
+    // verifying draft tokens and discarding rejected suffix slots). Reclaims now-empty tail pages.
+    StatusCode rollback_tokens(uint32_t count) noexcept;
+
     // Accessors for Metal / Swift bindings & diagnostics
     const PagedKVConfig& config() const noexcept { return cfg_; }
     uint32_t cached_tokens() const noexcept { return cached_tokens_; }

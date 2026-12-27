@@ -33,10 +33,27 @@ struct GemvParams {
     uint blocks_per_row;
 };
 
+struct GemmParams {
+    uint M;              // Number of tokens in prompt chunk / speculative verify batch
+    uint N;              // Output features
+    uint K;              // Input features
+    uint blocks_per_row; // (K + 31) / 32
+};
+
+struct EmbedParams {
+    uint token_id;
+    uint hidden_size;
+    uint is_fp16;        // 1 = FP16 table, 0 = FP32 table
+};
+
+struct ResidualAddParams {
+    uint count;
+};
+
 struct RMSNormParams {
     uint dim;
     float eps;
-    uint fuse_residual; // 1 = add residual in-place to hidden before RMSNorm
+    uint fuse_residual;  // 1 = add residual in-place to hidden before RMSNorm
 };
 
 struct RoPEParams {
@@ -50,6 +67,14 @@ struct SwiGLUParams {
     uint count;
 };
 
+struct KVWriteParams {
+    uint layer_idx;
+    uint num_layers;
+    uint page_size;
+    uint kv_dim;
+    uint token_pos;
+};
+
 struct PagedAttnParams {
     uint num_q_heads;
     uint num_kv_heads;
@@ -58,6 +83,18 @@ struct PagedAttnParams {
     uint layer_idx;
     uint page_size;
     uint seq_len;
+    float inv_sqrt_head_dim;
+};
+
+struct FlashPrefillParams {
+    uint num_q_heads;
+    uint num_kv_heads;
+    uint head_dim;
+    uint num_layers;
+    uint layer_idx;
+    uint page_size;
+    uint start_pos;      // Number of tokens already in KV-Cache before this chunk
+    uint chunk_len;      // Number of new tokens in this Prefill / Verify chunk
     float inv_sqrt_head_dim;
 };
 

@@ -174,5 +174,24 @@ public final class AetherANEBackend: @unchecked Sendable {
         }
         return logits
     }
+
+    /// Reads the FP16 K/V buffers stored inside iOS 18 `MLState` so `AetherMetalExecutor`
+    /// can import ANE Chunked Prefill KV states into its Paged GPU KV Pool for peak-speed Decode.
+    public func exportKVStateToMetal(
+        kStateName: String = "k_cache",
+        vStateName: String = "v_cache",
+        handler: (_ kPtr: UnsafePointer<UInt16>, _ vPtr: UnsafePointer<UInt16>) -> Void
+    ) throws {
+        guard let state = kvState else {
+            throw AetherANEError.modelNotLoaded("kvState")
+        }
+        state.withMultiArray(for: kStateName) { kArray in
+            state.withMultiArray(for: vStateName) { vArray in
+                let kPtr = kArray.dataPointer.assumingMemoryBound(to: UInt16.self)
+                let vPtr = vArray.dataPointer.assumingMemoryBound(to: UInt16.self)
+                handler(kPtr, vPtr)
+            }
+        }
+    }
 }
 #endif
